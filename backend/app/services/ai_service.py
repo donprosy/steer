@@ -123,6 +123,7 @@ def build_business_context(business_id, period="this_month"):
         select(Expense.category, func.sum(Expense.amount).label("amount"))
         .where(
             Expense.business_id == business_id,
+            Expense.is_voided.is_(False),
             Expense.expense_date >= start,
             Expense.expense_date <= end,
         )

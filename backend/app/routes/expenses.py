@@ -15,6 +15,8 @@ from app.services.expense_service import (
     serialize_expense,
     validate_expense_input,
 )
+from app.services.audit_service import record_audit_event
+from app.services.auth_service import utc_now
 
 expenses = Blueprint("expenses", __name__)
 logger = logging.getLogger(__name__)
@@ -79,7 +81,9 @@ def create_expense(business_id):
     try:
         data = validate_expense_input(_request_payload())
         expense = Expense(business_id=business_id, **data)
+        expense.created_by_id = g.current_user.id
         db.session.add(expense)
+        record_audit_event(business_id, g.current_user, "expense.created", "expense")
         db.session.commit()
     except ExpenseInputError as exc:
         db.session.rollback()
@@ -99,8 +103,19 @@ def update_expense(business_id, expense_id):
         return error_response("expense_not_found", "Expense not found.", 404)
     try:
         data = validate_expense_input(_request_payload(), partial=True)
+        previous = {
+            "category": expense.category,
+            "description": expense.description,
+            "amount": str(expense.amount),
+        }
         for field, value in data.items():
             setattr(expense, field, value)
+        expense.modified_by_id = g.current_user.id
+        record_audit_event(
+            business_id, g.current_user, "expense.updated", "expense", expense.id,
+            previous=previous,
+            new={field: str(value) for field, value in data.items()},
+        )
         db.session.commit()
     except ExpenseInputError as exc:
         db.session.rollback()
@@ -114,6 +129,24 @@ def delete_expense(business_id, expense_id):
     expense = db.session.get(Expense, expense_id)
     if expense is None or expense.business_id != business_id:
         return error_response("expense_not_found", "Expense not found.", 404)
-    db.session.delete(expense)
+    payload = _request_payload()
+    reason = payload.get("reason") if isinstance(payload, dict) else None
+    if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 500:
+        return error_response(
+            "validation_error",
+            "A void reason between 1 and 500 characters is required.",
+            400,
+        )
+    expense.is_voided = True
+    expense.voided_at = utc_now()
+    expense.void_reason = reason.strip()
+    expense.modified_by_id = g.current_user.id
+    expense.voided_by_id = g.current_user.id
+    record_audit_event(
+        business_id, g.current_user, "expense.voided", "expense", expense.id,
+        reason=expense.void_reason,
+        previous={"is_voided": False},
+        new={"is_voided": True},
+    )
     db.session.commit()
-    return jsonify({"message": "Expense deleted."})
+    return jsonify({"message": "Expense voided."})

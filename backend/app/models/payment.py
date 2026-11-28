@@ -31,8 +31,15 @@ class Payment(db.Model):
     reference = db.Column(db.String(64), nullable=False, unique=True)
     status = db.Column(db.String(16), nullable=False, default="received")
     notes = db.Column(db.Text, nullable=True)
+    created_by_id = db.Column(db.String(36), db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=utc_now)
 
     business = db.relationship("Business", back_populates="payments")
     sale = db.relationship("Sale", back_populates="payments")
     customer = db.relationship("Customer", back_populates="payments")
+    created_by = db.relationship("User")
+    returned_items = db.relationship(
+        "SaleRefundItem",
+        back_populates="payment",
+        cascade="all, delete-orphan",
+    )

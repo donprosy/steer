@@ -59,7 +59,7 @@ def summarize_business_finances(business_id, start_date=None, end_date=None):
         for product_id, quantity, unit_cost in rows:
             cogs += (Decimal(str(quantity)) * Decimal(str(unit_cost))).quantize(Decimal("0.01"))
 
-    expense_filters = [Expense.business_id == business_id]
+    expense_filters = [Expense.business_id == business_id, Expense.is_voided.is_(False)]
     if start_date is not None:
         expense_filters.append(Expense.expense_date >= start_date)
     if end_date is not None:

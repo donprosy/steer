@@ -9,6 +9,9 @@ import {
   ExpensesPage as ExpenseManagementPage,
   InventoryPage,
   ProductPage,
+  SupplierPage,
+  PurchasePage,
+  EmployeePage,
   ReportsPage as BusinessReportsPage,
 } from "./BusinessPages.jsx";
 import AssistantPage from "./AssistantPage.jsx";
@@ -138,6 +141,7 @@ function OverviewPage({ data, loading, error, range, onRangeChange }) {
         <MetricCard title="Customers" value={analytics.customer_count || 0} hint="In this workspace" icon="users" variant="purple" />
         <MetricCard title="Products in stock" value={analytics.products_in_stock || 0} hint={`${analytics.out_of_stock_count || 0} out of stock`} icon="package" variant="blue" />
         <MetricCard title="Inventory units" value={analytics.inventory_units || "0"} hint="Current available quantity" icon="cube" variant="green" />
+        <MetricCard title="Inventory value (estimate)" value={money(analytics.inventory_value_estimate || 0)} hint="On-hand units × current purchase cost" icon="cube" variant="blue" />
       </div>
       <section className="panel business-trend-panel">
         <div className="panel-title"><div><h2>Sales and expenses</h2><p>Net sales and recorded expenses in the selected period.</p></div></div>
@@ -235,6 +239,8 @@ function SalesPage({
   const [selectedSale, setSelectedSale] = useState(null);
   const [paymentAmount, setPaymentAmount] = useState("");
   const [refundAmount, setRefundAmount] = useState("");
+  const [refundReason, setRefundReason] = useState("");
+  const [returnedQuantities, setReturnedQuantities] = useState({});
   const [paymentMethod, setPaymentMethod] = useState("cash");
   const [cancelReason, setCancelReason] = useState("");
   const [editNotes, setEditNotes] = useState("");
@@ -255,6 +261,8 @@ function SalesPage({
     setInitialPayment("");
     setPaymentAmount("");
     setRefundAmount("");
+    setRefundReason("");
+    setReturnedQuantities({});
     setActionError("");
     setActionNotice("");
   }, [businessId]);
@@ -425,6 +433,9 @@ function SalesPage({
     try {
       const payload = await businessApi.getSale(businessId, saleId);
       setSelectedSale(payload.sale);
+      setReturnedQuantities(Object.fromEntries(
+        (payload.sale.items || []).map((item) => [item.id, "0"]),
+      ));
       setEditNotes(payload.sale.notes || "");
       setEditSaleDate((payload.sale.sale_date || "").slice(0, 10));
     } catch (error) {
@@ -465,8 +476,17 @@ function SalesPage({
         setPaymentAmount("");
         notice = "Payment recorded.";
       } else if (action === "refund") {
-        await businessApi.recordRefund(businessId, selectedSale.id, { amount, method: paymentMethod });
+        await businessApi.recordRefund(businessId, selectedSale.id, {
+          amount,
+          method: paymentMethod,
+          reason: refundReason,
+          return_items: Object.entries(returnedQuantities)
+            .filter(([, quantity]) => Number(quantity) > 0)
+            .map(([sale_item_id, quantity]) => ({ sale_item_id, quantity })),
+        });
         setRefundAmount("");
+        setRefundReason("");
+        setReturnedQuantities({});
         notice = "Refund recorded.";
       } else {
         await businessApi.cancelSale(businessId, selectedSale.id, cancelReason);
@@ -591,12 +611,16 @@ function SalesPage({
           </form>
           {["owner", "manager"].includes(businessRole) && <>
             <form onSubmit={(event) => submitSaleAction(event, "refund", refundAmount)}>
-              <label><span>Record refund</span><input required type="number" min="0.01" step="0.01" value={refundAmount} onChange={(event) => setRefundAmount(event.target.value)} /></label>
+              <label><span>Refund amount</span><input required type="number" min="0.01" step="0.01" value={refundAmount} onChange={(event) => setRefundAmount(event.target.value)} /></label>
+              <label><span>Refund reason</span><input required maxLength="500" value={refundReason} onChange={(event) => setRefundReason(event.target.value)} /></label>
               <label><span>Method</span><select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}><option value="cash">Cash</option><option value="bank_transfer">Bank transfer</option><option value="pos">POS</option><option value="other">Other</option></select></label>
+              <fieldset><legend>Products physically returned to stock (optional)</legend>
+                {(selectedSale.items || []).filter((item) => item.product_type === "product").map((item) => <label key={item.id}><span>{item.description} (sold: {item.quantity})</span><input aria-label={`Returned quantity for ${item.description}`} type="number" min="0" max={item.quantity} step="0.001" value={returnedQuantities[item.id] ?? "0"} onChange={(event) => setReturnedQuantities((current) => ({ ...current, [item.id]: event.target.value }))} /></label>)}
+              </fieldset>
               <button type="submit" className="primary-button" disabled={actionSaving}>Record refund</button>
             </form>
             <form onSubmit={(event) => submitSaleAction(event, "cancel", cancelReason)}>
-              <label><span>Cancellation reason</span><input maxLength="500" value={cancelReason} onChange={(event) => setCancelReason(event.target.value)} /></label>
+              <label><span>Cancellation reason</span><input required maxLength="500" value={cancelReason} onChange={(event) => setCancelReason(event.target.value)} /></label>
               <button type="submit" className="primary-button" disabled={actionSaving}>Cancel sale</button>
             </form>
           </>}
@@ -694,6 +718,12 @@ function DashboardPage({ page, businessId, businessRole, onProfileSaved, user })
       return <ExpenseManagementPage businessId={businessId} businessRole={businessRole} range={expenseRange} onRangeChange={setExpenseRange} />;
     case "customers":
       return <CustomerPage businessId={businessId} businessRole={businessRole} />;
+    case "suppliers":
+      return <SupplierPage businessId={businessId} businessRole={businessRole} />;
+    case "purchases":
+      return <PurchasePage businessId={businessId} businessRole={businessRole} />;
+    case "employees":
+      return <EmployeePage businessId={businessId} businessRole={businessRole} />;
     case "products":
       return <ProductPage businessId={businessId} businessRole={businessRole} />;
     case "inventory":

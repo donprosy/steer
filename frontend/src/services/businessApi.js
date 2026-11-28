@@ -166,10 +166,10 @@ export const businessApi = {
       body: expense,
     });
   },
-  deleteExpense(businessId, expenseId) {
+  deleteExpense(businessId, expenseId, reason) {
     return request(businessPath(businessId, `/expenses/${encodeURIComponent(expenseId)}`), {
       method: "DELETE",
-      body: {},
+      body: { reason },
     });
   },
   getReports(businessId, type = "sales", range = "this_month", params = {}) {

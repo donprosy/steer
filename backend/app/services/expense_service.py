@@ -87,7 +87,7 @@ def validate_expense_input(payload, partial=False):
 
 
 def search_expenses(business_id, search, page, per_page, start_date=None, end_date=None):
-    filters = [Expense.business_id == business_id]
+    filters = [Expense.business_id == business_id, Expense.is_voided.is_(False)]
     if search:
         escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pattern = f"%{escaped}%"
@@ -122,6 +122,10 @@ def serialize_expense(expense):
         "payment_method": expense.payment_method,
         "expense_date": normalized_datetime(expense.expense_date).isoformat(),
         "notes": expense.notes,
+        "is_voided": expense.is_voided,
+        "voided_at": normalized_datetime(expense.voided_at).isoformat() if expense.voided_at else None,
+        "void_reason": expense.void_reason,
+        "voided_by_id": expense.voided_by_id,
         "created_at": normalized_datetime(expense.created_at).isoformat(),
         "updated_at": normalized_datetime(expense.updated_at).isoformat(),
     }

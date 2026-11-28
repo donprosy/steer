@@ -1,6 +1,10 @@
 import { useEffect, useState } from "react";
 import { customerApi } from "../services/customerApi.js";
 import { businessApi } from "../services/businessApi.js";
+import { supplierApi } from "../services/supplierApi.js";
+import { purchaseApi } from "../services/purchaseApi.js";
+import { membershipApi } from "../services/membershipApi.js";
+import { recurringExpenseApi } from "../services/recurringExpenseApi.js";
 import { PageHeading } from "../components/UI.jsx";
 
 const money = (value) => new Intl.NumberFormat("en-NG", {
@@ -530,6 +534,16 @@ function ExpensesPage({ businessId, businessRole, range, onRangeChange }) {
   const [editingId, setEditingId] = useState("");
   const [formError, setFormError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [recurrence, setRecurrence] = useState("monthly");
+  const [nextRunAt, setNextRunAt] = useState(
+    () => new Date(Date.now() + 60 * 60 * 1000).toISOString().slice(0, 16),
+  );
+  const [scheduleSaving, setScheduleSaving] = useState(false);
+  const recurring = useBusinessData(
+    () => recurringExpenseApi.list(businessId),
+    [businessId],
+  );
+  const canManageRecurring = ["owner", "manager"].includes(businessRole);
   const records = useBusinessData(
     () => businessApi.getExpenses(businessId, {
       q: query, page, per_page: 25, range,
@@ -573,12 +587,61 @@ function ExpensesPage({ businessId, businessRole, range, onRangeChange }) {
   }
 
   async function removeExpense(expense) {
-    if (!window.confirm(`Delete expense “${expense.description}”?`)) return;
+    const reason = window.prompt(`Why are you voiding “${expense.description}”?`);
+    if (!reason?.trim()) return;
     setFormError("");
     try {
-      await businessApi.deleteExpense(businessId, expense.id);
+      await businessApi.deleteExpense(businessId, expense.id, reason.trim());
       if (page > 1 && records.data?.expenses?.length === 1) setPage(page - 1);
       else records.refresh();
+    } catch (error) {
+      setFormError(error.message);
+    }
+  }
+
+  async function createSchedule(event) {
+    event.preventDefault();
+    setScheduleSaving(true);
+    setFormError("");
+    try {
+      await recurringExpenseApi.create(businessId, {
+        category,
+        description,
+        amount,
+        payment_method: method,
+        frequency: recurrence,
+        next_run_at: new Date(nextRunAt).toISOString(),
+      });
+      setCategory("");
+      setDescription("");
+      setAmount("");
+      setNotes("");
+      recurring.refresh();
+    } catch (error) {
+      setFormError(error.message);
+    } finally {
+      setScheduleSaving(false);
+    }
+  }
+
+  async function runScheduledExpense(schedule) {
+    setFormError("");
+    try {
+      await recurringExpenseApi.generate(businessId, schedule.id);
+      recurring.refresh();
+      records.refresh();
+    } catch (error) {
+      setFormError(error.message);
+    }
+  }
+
+  async function toggleSchedule(schedule) {
+    setFormError("");
+    try {
+      await recurringExpenseApi.update(businessId, schedule.id, {
+        status: schedule.status === "active" ? "paused" : "active",
+      });
+      recurring.refresh();
     } catch (error) {
       setFormError(error.message);
     }
@@ -612,7 +675,7 @@ function ExpensesPage({ businessId, businessRole, range, onRangeChange }) {
         </div>
         <LoadState loading={records.loading} error={records.error}>
           <div className="table-scroll"><table><thead><tr><th>CATEGORY</th><th>DESCRIPTION</th><th>DATE</th><th>AMOUNT</th>{businessRole !== "staff" && <th>ACTIONS</th>}</tr></thead>
-            <tbody>{(records.data?.expenses || []).map((item) => <tr key={item.id}><td>{item.category}</td><td>{item.description}</td><td>{dateLabel(item.expense_date)}</td><td>{money(item.amount)}</td>{businessRole !== "staff" && <td><button type="button" className="quiet-button" onClick={() => { setEditingId(item.id); setCategory(item.category); setDescription(item.description); setAmount(item.amount); setMethod(item.payment_method || "cash"); setExpenseDate((item.expense_date || "").slice(0, 10)); setNotes(item.notes || ""); }}>Edit</button><button type="button" className="quiet-button" onClick={() => removeExpense(item)}>Delete</button></td>}</tr>)}</tbody>
+            <tbody>{(records.data?.expenses || []).map((item) => <tr key={item.id}><td>{item.category}</td><td>{item.description}</td><td>{dateLabel(item.expense_date)}</td><td>{money(item.amount)}</td>{businessRole !== "staff" && <td><button type="button" className="quiet-button" onClick={() => { setEditingId(item.id); setCategory(item.category); setDescription(item.description); setAmount(item.amount); setMethod(item.payment_method || "cash"); setExpenseDate((item.expense_date || "").slice(0, 10)); setNotes(item.notes || ""); }}>Edit</button><button type="button" className="quiet-button customer-actions__delete" onClick={() => removeExpense(item)}>Void</button></td>}</tr>)}</tbody>
           </table></div>
           {!records.data?.expenses?.length && <div className="empty-state">No expenses recorded for this filter.</div>}
           {records.data?.expenses?.length > 0 && (records.data.pagination?.pages || 0) > 1 && <div className="customer-list-footer">
@@ -625,12 +688,37 @@ function ExpensesPage({ businessId, businessRole, range, onRangeChange }) {
           </div>}
         </LoadState>
       </Panel>
+      <Panel title="Recurring expenses" description="Create schedules and safely generate due expense records.">
+        {canManageRecurring && <form className="management-form" onSubmit={createSchedule}>
+          <label><span>Category</span><input required maxLength="80" value={category} onChange={(event) => setCategory(event.target.value)} /></label>
+          <label><span>Description</span><input required maxLength="255" value={description} onChange={(event) => setDescription(event.target.value)} /></label>
+          <label><span>Amount (NGN)</span><input required type="number" min="0.01" step="0.01" value={amount} onChange={(event) => setAmount(event.target.value)} /></label>
+          <label><span>Payment method</span><select value={method} onChange={(event) => setMethod(event.target.value)}><option value="cash">Cash</option><option value="bank_transfer">Bank transfer</option><option value="pos">POS</option><option value="other">Other</option></select></label>
+          <label><span>Frequency</span><select value={recurrence} onChange={(event) => setRecurrence(event.target.value)}><option value="daily">Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option><option value="yearly">Yearly</option></select></label>
+          <label><span>Next occurrence</span><input required type="datetime-local" value={nextRunAt} onChange={(event) => setNextRunAt(event.target.value)} /></label>
+          <button type="submit" className="primary-button" disabled={scheduleSaving}>{scheduleSaving ? "Saving…" : "Create schedule"}</button>
+        </form>}
+        <LoadState loading={recurring.loading} error={recurring.error}>
+          {recurring.data?.recurring_expenses?.length
+            ? <div className="table-scroll"><table><thead><tr><th>DESCRIPTION</th><th>AMOUNT</th><th>FREQUENCY</th><th>NEXT RUN</th><th>STATUS</th>{canManageRecurring && <th>ACTIONS</th>}</tr></thead><tbody>
+              {recurring.data.recurring_expenses.map((schedule) => <tr key={schedule.id}>
+                <td>{schedule.description}<small>{schedule.category}</small></td><td>{money(schedule.amount)}</td><td>{schedule.frequency}</td><td>{dateLabel(schedule.next_run_at)}</td><td>{schedule.status}</td>
+                {canManageRecurring && <td><div className="customer-actions">
+                  <button type="button" className="quiet-button" onClick={() => toggleSchedule(schedule)}>{schedule.status === "active" ? "Pause" : "Activate"}</button>
+                  {schedule.status === "active" && <button type="button" className="quiet-button" onClick={() => runScheduledExpense(schedule)}>Generate due</button>}
+                </div></td>}
+              </tr>)}
+            </tbody></table></div>
+            : <div className="empty-state">No recurring expenses are scheduled.</div>}
+        </LoadState>
+      </Panel>
     </>
   );
 }
 
 const reportDefinitions = {
   sales: { label: "Sales", columns: [["id", "REFERENCE"], ["customer", "CUSTOMER"], ["amount", "AMOUNT"], ["status", "STATUS"], ["date", "DATE"]] },
+  supplier_purchases: { label: "Supplier purchases", columns: [["id", "REFERENCE"], ["supplier", "SUPPLIER"], ["total_amount", "TOTAL"], ["amount_paid", "PAID"], ["outstanding_balance", "BALANCE"], ["status", "STATUS"], ["date", "DATE"]] },
   expenses: { label: "Expenses", columns: [["category", "CATEGORY"], ["description", "DESCRIPTION"], ["amount", "AMOUNT"], ["date", "DATE"]] },
   inventory: { label: "Inventory", columns: [["name", "PRODUCT"], ["quantity_on_hand", "IN STOCK"], ["reorder_level", "REORDER LEVEL"], ["category", "CATEGORY"]] },
   customers: { label: "Customers", columns: [["name", "CUSTOMER"], ["phone", "PHONE"], ["total_purchases", "TOTAL SALES"], ["outstanding_balance", "OUTSTANDING"]] },
@@ -641,7 +729,7 @@ const reportDefinitions = {
 };
 
 function reportValue(key, value) {
-  if (["amount", "total_purchases", "outstanding_balance", "revenue"].includes(key)) return money(value);
+  if (["amount", "total_purchases", "outstanding_balance", "revenue", "total_amount", "amount_paid"].includes(key)) return money(value);
   if (key === "date") return dateLabel(value);
   return value ?? "—";
 }
@@ -729,6 +817,422 @@ function ReportsPage({ businessId }) {
   );
 }
 
+function SupplierPage({ businessId, businessRole }) {
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState(1);
+  const [status, setStatus] = useState("active");
+  const [editingId, setEditingId] = useState("");
+  const [viewingSupplier, setViewingSupplier] = useState(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [form, setForm] = useState({
+    full_name: "",
+    company_name: "",
+    phone: "",
+    email: "",
+    address: "",
+    notes: "",
+  });
+  const perPage = 25;
+  const suppliers = useBusinessData(
+    () => supplierApi.list(businessId, { page, perPage, query, status }),
+    [businessId, page, query, status],
+  );
+  const canManageSuppliers = ["owner", "manager"].includes(businessRole);
+  const count = suppliers.data?.pagination?.total || 0;
+  const pages = Math.max(suppliers.data?.pagination?.pages || 1, 1);
+
+  useEffect(() => {
+    setPage(1);
+    setQuery("");
+    setStatus("active");
+    setEditingId("");
+    setViewingSupplier(null);
+    setForm({ full_name: "", company_name: "", phone: "", email: "", address: "", notes: "" });
+  }, [businessId]);
+
+  function update(field, value) {
+    setForm((current) => ({ ...current, [field]: value }));
+  }
+
+  async function submit(event) {
+    event.preventDefault();
+    setSaving(true);
+    setError("");
+    setNotice("");
+    try {
+      const payload = {
+        full_name: form.full_name,
+        company_name: form.company_name || null,
+        phone: form.phone || null,
+        email: form.email || null,
+        address: form.address || null,
+        notes: form.notes || null,
+      };
+      if (editingId) {
+        await supplierApi.update(businessId, editingId, payload);
+      } else {
+        await supplierApi.create(businessId, payload);
+      }
+      setEditingId("");
+      setForm({ full_name: "", company_name: "", phone: "", email: "", address: "", notes: "" });
+      setNotice(editingId ? "Supplier updated." : "Supplier added.");
+      if (!editingId) setPage(1);
+      suppliers.refresh();
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function removeSupplier(supplier) {
+    if (!window.confirm(`Archive ${supplier.full_name}? Their purchase history will be retained.`)) return;
+    setError("");
+    setNotice("");
+    try {
+      await supplierApi.remove(businessId, supplier.id);
+      setNotice("Supplier archived.");
+      suppliers.refresh();
+    } catch (failure) {
+      setError(failure.message);
+    }
+  }
+
+  async function restoreSupplier(supplier) {
+    setError("");
+    setNotice("");
+    try {
+      await supplierApi.restore(businessId, supplier.id);
+      setNotice("Supplier restored.");
+      suppliers.refresh();
+    } catch (failure) {
+      setError(failure.message);
+    }
+  }
+
+  async function viewSupplier(supplier) {
+    setViewingSupplier(null);
+    setDetailLoading(true);
+    setError("");
+    try {
+      const payload = await supplierApi.get(businessId, supplier.id);
+      setViewingSupplier(payload);
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      setDetailLoading(false);
+    }
+  }
+
+  function editSupplier(supplier) {
+    setEditingId(supplier.id);
+    setForm({
+      full_name: supplier.full_name || "",
+      company_name: supplier.company_name || "",
+      phone: supplier.phone || "",
+      email: supplier.email || "",
+      address: supplier.address || "",
+      notes: supplier.notes || "",
+    });
+  }
+
+  return (
+    <>
+      <PageHeading eyebrow="SUPPLIERS" title="Suppliers" description="Maintain supplier contacts and purchasing information for this workspace." />
+      {canManageSuppliers && (
+        <Panel title={editingId ? "Edit supplier" : "Add a supplier"} description="Supplier records are private to this business workspace.">
+          <form className="customer-form" onSubmit={submit}>
+            <div className="customer-form__fields">
+              <label><span>Contact name</span><input required maxLength="160" value={form.full_name} onChange={(event) => update("full_name", event.target.value)} /></label>
+              <label><span>Company <span className="field-optional">(optional)</span></span><input maxLength="160" value={form.company_name} onChange={(event) => update("company_name", event.target.value)} /></label>
+              <label><span>Phone <span className="field-optional">(optional)</span></span><input maxLength="32" value={form.phone} onChange={(event) => update("phone", event.target.value)} /></label>
+              <label><span>Email <span className="field-optional">(optional)</span></span><input type="email" maxLength="254" value={form.email} onChange={(event) => update("email", event.target.value)} /></label>
+              <label><span>Address <span className="field-optional">(optional)</span></span><input maxLength="500" value={form.address} onChange={(event) => update("address", event.target.value)} /></label>
+              <label><span>Notes <span className="field-optional">(optional)</span></span><input maxLength="2000" value={form.notes} onChange={(event) => update("notes", event.target.value)} /></label>
+            </div>
+            <div className="customer-form__actions">
+              <button type="submit" className="primary-button" disabled={saving}>{saving ? "Saving…" : editingId ? "Save changes" : "Add supplier"}</button>
+              {editingId && <button type="button" className="quiet-button" onClick={() => { setEditingId(""); setForm({ full_name: "", company_name: "", phone: "", email: "", address: "", notes: "" }); }}>Cancel edit</button>}
+            </div>
+          </form>
+        </Panel>
+      )}
+      {error && <p className="form-feedback form-feedback--error" role="alert">{error}</p>}
+      {notice && <p className="form-feedback" role="status">{notice}</p>}
+      <Panel title="Supplier directory" description={`${count} ${count === 1 ? "supplier" : "suppliers"}`}>
+        <div className="management-toolbar">
+          <label><span>Search suppliers</span><input type="search" value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); }} placeholder="Name, company, phone, or email" /></label>
+          <label><span>Supplier status</span><select value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}><option value="active">Active</option><option value="archived">Archived</option><option value="all">All</option></select></label>
+        </div>
+        <LoadState loading={suppliers.loading} error={suppliers.error}>
+          {suppliers.data?.suppliers?.length ? (
+            <>
+              <div className="table-scroll">
+                <table>
+                  <thead><tr><th>CONTACT</th><th>COMPANY</th><th>PHONE</th><th>EMAIL</th><th>OUTSTANDING</th><th>STATUS</th>{canManageSuppliers && <th>ACTIONS</th>}</tr></thead>
+                  <tbody>{suppliers.data.suppliers.map((supplier) => (
+                    <tr key={supplier.id}>
+                      <td>{supplier.full_name}</td>
+                      <td>{supplier.company_name || "—"}</td>
+                      <td>{supplier.phone || "—"}</td>
+                      <td>{supplier.email || "—"}</td>
+                      <td>{money(supplier.outstanding_balance)}</td>
+                      <td>{supplier.is_active ? "Active" : "Archived"}</td>
+                      {canManageSuppliers && (
+                        <td><div className="customer-actions">
+                          <button type="button" className="quiet-button" onClick={() => viewSupplier(supplier)}>View</button>
+                          <button type="button" className="quiet-button" onClick={() => editSupplier(supplier)}>Edit</button>
+                          {supplier.is_active
+                            ? <button type="button" className="quiet-button customer-actions__delete" onClick={() => removeSupplier(supplier)}>Archive</button>
+                            : <button type="button" className="quiet-button" onClick={() => restoreSupplier(supplier)}>Restore</button>}
+                        </div></td>
+                      )}
+                    </tr>
+                  ))}</tbody>
+                </table>
+              </div>
+              {pages > 1 && <div className="customer-list-footer"><span>Page {page} of {pages}</span><nav className="customer-pagination">
+                <button type="button" className="quiet-button" disabled={page <= 1} onClick={() => setPage((current) => current - 1)}>Previous</button>
+                <button type="button" className="quiet-button" disabled={page >= pages} onClick={() => setPage((current) => current + 1)}>Next</button>
+              </nav></div>}
+            </>
+          ) : <div className="empty-state">{query ? "No suppliers match your search." : "No suppliers yet."}</div>}
+        </LoadState>
+      </Panel>
+      {detailLoading && <div className="empty-state" role="status">Loading supplier details…</div>}
+      {viewingSupplier && <Panel
+        title={viewingSupplier.supplier.full_name}
+        description={viewingSupplier.supplier.company_name || "Supplier profile"}
+      >
+        <dl className="detail-grid">
+          <div><dt>Phone</dt><dd>{viewingSupplier.supplier.phone || "—"}</dd></div>
+          <div><dt>Email</dt><dd>{viewingSupplier.supplier.email || "—"}</dd></div>
+          <div><dt>Address</dt><dd>{viewingSupplier.supplier.address || "—"}</dd></div>
+          <div><dt>Outstanding balance</dt><dd>{money(viewingSupplier.outstanding_balance)}</dd></div>
+        </dl>
+        <h3 className="management-subheading">Purchase history</h3>
+        {viewingSupplier.purchase_history?.length
+          ? <div className="table-scroll"><table><thead><tr><th>REFERENCE</th><th>DATE</th><th>STATUS</th><th>TOTAL</th><th>PAID</th><th>BALANCE</th></tr></thead><tbody>
+            {viewingSupplier.purchase_history.map((purchase) => <tr key={purchase.id}><td>{purchase.reference_number}</td><td>{dateLabel(purchase.purchase_date)}</td><td>{purchase.status}</td><td>{money(purchase.total_amount)}</td><td>{money(purchase.amount_paid)}</td><td>{money(purchase.outstanding_balance)}</td></tr>)}
+          </tbody></table></div>
+          : <div className="empty-state">No purchases recorded for this supplier.</div>}
+      </Panel>}
+    </>
+  );
+}
+
+function PurchasePage({ businessId, businessRole }) {
+  const [supplierId, setSupplierId] = useState("");
+  const [reference, setReference] = useState("");
+  const [payment, setPayment] = useState("");
+  const [paymentMethod, setPaymentMethod] = useState("cash");
+  const [purchaseDate, setPurchaseDate] = useState(new Date().toISOString().slice(0, 10));
+  const [items, setItems] = useState([{ product_id: "", quantity: "1", unit_cost: "" }]);
+  const [payingPurchaseId, setPayingPurchaseId] = useState("");
+  const [paymentAmount, setPaymentAmount] = useState("");
+  const [purchasePaymentMethod, setPurchasePaymentMethod] = useState("cash");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [saving, setSaving] = useState(false);
+  const suppliers = useBusinessData(() => supplierApi.list(businessId, { perPage: 100 }), [businessId]);
+  const products = useBusinessData(() => businessApi.getProducts(businessId, { page: 1, per_page: 100, q: "" }), [businessId]);
+  const purchases = useBusinessData(() => purchaseApi.list(businessId), [businessId]);
+  const canManage = ["owner", "manager"].includes(businessRole);
+
+  async function createPurchase(event) {
+    event.preventDefault();
+    setSaving(true); setError(""); setNotice("");
+    try {
+      await purchaseApi.create(businessId, {
+        supplier_id: supplierId,
+        reference_number: reference || undefined,
+        purchase_date: purchaseDate,
+        initial_payment_amount: payment || "0",
+        initial_payment_method: paymentMethod,
+        items: items.filter((item) => item.product_id && item.quantity && item.unit_cost),
+      });
+      setSupplierId(""); setReference(""); setPayment("");
+      setPurchaseDate(new Date().toISOString().slice(0, 10));
+      setItems([{ product_id: "", quantity: "1", unit_cost: "" }]);
+      setNotice("Supplier purchase recorded.");
+      purchases.refresh();
+    } catch (failure) { setError(failure.message); }
+    finally { setSaving(false); }
+  }
+
+  async function receive(purchase) {
+    setError(""); setNotice("");
+    try { await purchaseApi.receive(businessId, purchase.id); setNotice("Purchase stock received."); purchases.refresh(); }
+    catch (failure) { setError(failure.message); }
+  }
+
+  async function cancelPurchase(purchase) {
+    if (!window.confirm("Cancel this purchase and reverse received stock?")) return;
+    const reason = window.prompt("Enter the reason for cancelling this purchase:");
+    if (!reason?.trim()) return;
+    setError(""); setNotice("");
+    try { await purchaseApi.cancel(businessId, purchase.id, reason.trim()); setNotice("Purchase cancelled."); purchases.refresh(); }
+    catch (failure) { setError(failure.message); }
+  }
+
+  async function recordPurchasePayment(event, purchase) {
+    event.preventDefault();
+    setError(""); setNotice("");
+    try {
+      await purchaseApi.pay(
+        businessId,
+        purchase.id,
+        paymentAmount,
+        purchasePaymentMethod,
+      );
+      setPaymentAmount("");
+      setPayingPurchaseId("");
+      setNotice("Supplier payment recorded.");
+      purchases.refresh();
+    } catch (failure) {
+      setError(failure.message);
+    }
+  }
+
+  const total = items.reduce(
+    (sum, item) => sum + Number(item.quantity || 0) * Number(item.unit_cost || 0),
+    0,
+  );
+
+  return (
+    <>
+      <PageHeading eyebrow="PURCHASING" title="Supplier purchases" description="Record purchases, receive stock, and track supplier balances." />
+      {error && <p className="form-feedback form-feedback--error" role="alert">{error}</p>}
+      {notice && <p className="form-feedback" role="status">{notice}</p>}
+      {canManage && (
+        <Panel title="Record purchase" description="Stock is not increased until the purchase is received.">
+          <form className="management-form" onSubmit={createPurchase}>
+            <label><span>Supplier</span><select required value={supplierId} onChange={(event) => setSupplierId(event.target.value)}><option value="">Select supplier</option>{(suppliers.data?.suppliers || []).map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.full_name}</option>)}</select></label>
+            <label><span>Reference <span className="field-optional">(optional)</span></span><input maxLength="64" value={reference} onChange={(event) => setReference(event.target.value)} /></label>
+            <label><span>Purchase date</span><input required type="date" value={purchaseDate} onChange={(event) => setPurchaseDate(event.target.value)} /></label>
+            <label><span>Initial payment <span className="field-optional">(optional)</span></span><input type="number" min="0" step="0.01" value={payment} onChange={(event) => setPayment(event.target.value)} /></label>
+            <label><span>Initial payment method</span><select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)}><option value="cash">Cash</option><option value="bank_transfer">Bank transfer</option><option value="pos">POS</option><option value="other">Other</option></select></label>
+            {items.map((item, index) => (
+              <div className="management-form__row" key={index}>
+                <label><span>Product</span><select required value={item.product_id} onChange={(event) => setItems((current) => current.map((row, rowIndex) => rowIndex === index ? { ...row, product_id: event.target.value } : row))}><option value="">Select product</option>{(products.data?.products || []).filter((product) => product.type === "product").map((product) => <option key={product.id} value={product.id}>{product.name}</option>)}</select></label>
+                <label><span>Quantity</span><input required type="number" min="0.001" step="0.001" value={item.quantity} onChange={(event) => setItems((current) => current.map((row, rowIndex) => rowIndex === index ? { ...row, quantity: event.target.value } : row))} /></label>
+                <label><span>Unit cost</span><input required type="number" min="0" step="0.01" value={item.unit_cost} onChange={(event) => setItems((current) => current.map((row, rowIndex) => rowIndex === index ? { ...row, unit_cost: event.target.value } : row))} /></label>
+                {items.length > 1 && <button type="button" className="quiet-button" onClick={() => setItems((current) => current.filter((_, rowIndex) => rowIndex !== index))}>Remove item</button>}
+              </div>
+            ))}
+            <p className="form-hint">Estimated total: {money(total)}</p>
+            <button type="button" className="quiet-button" onClick={() => setItems((current) => [...current, { product_id: "", quantity: "1", unit_cost: "" }])}>Add another item</button>
+            <button type="submit" className="primary-button" disabled={saving}>{saving ? "Saving…" : "Record purchase"}</button>
+          </form>
+        </Panel>
+      )}
+      <Panel title="Purchase history" description="Received stock and supplier balances.">
+        <LoadState loading={purchases.loading} error={purchases.error}>
+          {purchases.data?.purchases?.length ? (
+            <div className="table-scroll"><table><thead><tr><th>REFERENCE</th><th>DATE</th><th>SUPPLIER</th><th>TOTAL</th><th>PAID</th><th>BALANCE</th><th>STATUS</th><th>DETAILS</th>{canManage && <th>ACTIONS</th>}</tr></thead><tbody>{purchases.data.purchases.map((purchase) => (
+              <tr key={purchase.id}>
+                <td>{purchase.reference_number}</td><td>{dateLabel(purchase.purchase_date)}</td><td>{purchase.supplier_name}</td><td>{money(purchase.total_amount)}</td><td>{money(purchase.amount_paid)}</td><td>{money(purchase.outstanding_balance)}</td><td>{purchase.status}</td>
+                <td><details><summary>Items and payments</summary>
+                  <ul>{purchase.items?.map((item) => <li key={item.id}>{item.product_name}: {item.quantity} × {money(item.unit_cost)}{item.stock_received ? " · received" : " · not received"}</li>)}</ul>
+                  <ul>{purchase.payments?.map((item) => <li key={item.id}>{dateLabel(item.paid_at)} · {item.payment_method} · {money(item.amount)}{item.paid_by ? ` · ${item.paid_by}` : ""}</li>)}</ul>
+                </details></td>
+                {canManage && <td>
+                  <div className="customer-actions">
+                    {!purchase.received_at && purchase.status !== "cancelled" && <button type="button" className="quiet-button" onClick={() => receive(purchase)}>Receive stock</button>}
+                    {purchase.outstanding_balance !== "0.00" && purchase.status !== "cancelled" && <button type="button" className="quiet-button" onClick={() => { setPayingPurchaseId(payingPurchaseId === purchase.id ? "" : purchase.id); setPaymentAmount(""); }}>Record payment</button>}
+                    {purchase.status !== "cancelled" && <button type="button" className="quiet-button customer-actions__delete" onClick={() => cancelPurchase(purchase)}>Cancel</button>}
+                  </div>
+                  {payingPurchaseId === purchase.id && <form className="stack-form" onSubmit={(event) => recordPurchasePayment(event, purchase)}>
+                    <label><span>Payment amount</span><input required type="number" min="0.01" max={purchase.outstanding_balance} step="0.01" value={paymentAmount} onChange={(event) => setPaymentAmount(event.target.value)} /></label>
+                    <label><span>Payment method</span><select value={purchasePaymentMethod} onChange={(event) => setPurchasePaymentMethod(event.target.value)}><option value="cash">Cash</option><option value="bank_transfer">Bank transfer</option><option value="pos">POS</option><option value="other">Other</option></select></label>
+                    <button className="primary-button" type="submit">Save payment</button>
+                  </form>}
+                </td>}
+              </tr>
+            ))}</tbody></table></div>
+          ) : <div className="empty-state">No supplier purchases yet.</div>}
+        </LoadState>
+      </Panel>
+    </>
+  );
+}
+
+function EmployeePage({ businessId, businessRole }) {
+  const [email, setEmail] = useState("");
+  const [role, setRole] = useState("staff");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [savingMemberId, setSavingMemberId] = useState("");
+  const members = useBusinessData(() => membershipApi.list(businessId), [businessId]);
+  const canManage = businessRole === "owner";
+
+  async function invite(event) {
+    event.preventDefault(); setError(""); setNotice("");
+    try { await membershipApi.invite(businessId, email, role); setEmail(""); setNotice("Invitation created."); members.refresh(); }
+    catch (failure) { setError(failure.message); }
+  }
+
+  async function updateMember(member, patch) {
+    setError("");
+    setNotice("");
+    setSavingMemberId(member.id);
+    try {
+      await membershipApi.update(businessId, member.id, patch);
+      setNotice("Member access updated.");
+      members.refresh();
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      setSavingMemberId("");
+    }
+  }
+
+  async function resend(invitation) {
+    setError("");
+    setNotice("");
+    try {
+      await membershipApi.resend(businessId, invitation.id);
+      setNotice("Invitation resent.");
+      members.refresh();
+    } catch (failure) {
+      setError(failure.message);
+    }
+  }
+
+  async function revoke(invitation) {
+    if (!window.confirm(`Revoke the invitation for ${invitation.email}?`)) return;
+    setError("");
+    setNotice("");
+    try {
+      await membershipApi.revoke(businessId, invitation.id);
+      setNotice("Invitation revoked.");
+      members.refresh();
+    } catch (failure) {
+      setError(failure.message);
+    }
+  }
+
+  return (
+    <>
+      <PageHeading eyebrow="TEAM" title="Employees" description="Manage business members and secure invitations." />
+      {canManage && <Panel title="Invite employee" description="Invitations are delivered by email and expire after seven days.">
+        <form className="customer-form" onSubmit={invite}><div className="customer-form__fields"><label><span>Email</span><input required type="email" value={email} onChange={(event) => setEmail(event.target.value)} /></label><label><span>Role</span><select value={role} onChange={(event) => setRole(event.target.value)}><option value="staff">Staff</option><option value="manager">Manager</option></select></label></div><button type="submit" className="primary-button">Invite employee</button></form>
+      </Panel>}
+      {error && <p className="form-feedback form-feedback--error" role="alert">{error}</p>}
+      {notice && <p className="form-feedback" role="status">{notice}</p>}
+      <Panel title="Business members" description="Active and suspended workspace access.">
+        <LoadState loading={members.loading} error={members.error}>{members.data?.members?.length ? <div className="table-scroll"><table><thead><tr><th>NAME</th><th>EMAIL</th><th>ROLE</th><th>STATUS</th>{canManage && <th>MANAGE</th>}</tr></thead><tbody>{members.data.members.map((member) => <tr key={member.id}><td>{member.name}</td><td>{member.email}</td><td>{canManage && member.role !== "owner" ? <label><span className="sr-only">Role for {member.email}</span><select aria-label={`Role for ${member.email}`} disabled={savingMemberId === member.id} value={member.role} onChange={(event) => updateMember(member, { role: event.target.value })}><option value="staff">Staff</option><option value="manager">Manager</option></select></label> : member.role}</td><td>{member.status}</td>{canManage && <td>{member.role !== "owner" && <button type="button" className="quiet-button" disabled={savingMemberId === member.id} onClick={() => updateMember(member, { status: member.status === "active" ? "suspended" : "active" })}>{member.status === "active" ? "Deactivate" : "Activate"}</button>}</td>}</tr>)}</tbody></table></div> : <div className="empty-state">No members found.</div>}</LoadState>
+      </Panel>
+      {canManage && <Panel title="Invitations" description="Pending, accepted, revoked and expired invitations.">
+        <LoadState loading={members.loading} error={members.error}>{members.data?.invitations?.length ? <div className="table-scroll"><table><thead><tr><th>EMAIL</th><th>ROLE</th><th>STATUS</th><th>EXPIRES</th><th>ACTIONS</th></tr></thead><tbody>{members.data.invitations.map((invitation) => <tr key={invitation.id}><td>{invitation.email}</td><td>{invitation.role}</td><td>{invitation.status}</td><td>{dateLabel(invitation.expires_at)}</td><td>{invitation.status === "pending" && <div className="customer-actions"><button type="button" className="quiet-button" onClick={() => resend(invitation)}>Resend</button><button type="button" className="quiet-button customer-actions__delete" onClick={() => revoke(invitation)}>Revoke</button></div>}</td></tr>)}</tbody></table></div> : <div className="empty-state">No invitations yet.</div>}</LoadState>
+      </Panel>}
+    </>
+  );
+}
+
 function BusinessProfilePage({ businessId, businessRole, onProfileSaved, user }) {
   const profile = useBusinessData(() => businessApi.getBusiness(businessId), [businessId]);
   const [form, setForm] = useState(null);
@@ -808,4 +1312,4 @@ function BusinessProfilePage({ businessId, businessRole, onProfileSaved, user })
   );
 }
 
-export { CustomerPage, ExpensesPage, InventoryPage, ProductPage, ReportsPage, BusinessProfilePage };
+export { CustomerPage, SupplierPage, PurchasePage, EmployeePage, ExpensesPage, InventoryPage, ProductPage, ReportsPage, BusinessProfilePage };

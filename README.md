@@ -10,7 +10,7 @@ This project is independent of Don Prosy AI. No code or files have been copied f
 
 - Frontend: React, Vite, JavaScript, and CSS
 - Backend: Python, Flask, and a versioned REST API
-- Data layer: SQLAlchemy; SQLite for local development and PostgreSQL planned for production
+- Data layer: SQLAlchemy; SQLite for local development and PostgreSQL for production
 - Configuration: environment variables loaded locally from an untracked `.env` file
 
 ## Project layout
@@ -38,6 +38,7 @@ docs/
   API.md
   ARCHITECTURE.md
   DATABASE.md
+  DEPLOYMENT.md
   PRODUCT_REQUIREMENTS.md
   SECURITY.md
 STAGE_ROADMAP.md
@@ -64,7 +65,7 @@ flask --app run db upgrade
 python run.py
 ```
 
-Before running, edit the ignored `backend/.env` and replace the local placeholder `SECRET_KEY` with a random value. To deliver authentication OTPs through Gmail, set `AUTH_EMAIL_MODE=smtp`, `MAIL_SERVER=smtp.gmail.com`, `MAIL_PORT=587`, `MAIL_USE_TLS=1`, and set `MAIL_USERNAME`, `MAIL_PASSWORD`, and `MAIL_DEFAULT_SENDER` to your Gmail address, Google app password, and sender address. Gmail requires 2-Step Verification and an app password; do not use your normal Gmail password. Alternatively, use `AUTH_EMAIL_MODE=resend`, `RESEND_API_KEY`, and `MAIL_FROM` with a verified Resend sender. `AUTH_EMAIL_MODE=console` is for local development only and prints codes to the backend terminal. Do not commit credentials.
+For local development, use `AUTH_EMAIL_MODE=console`; verification and login OTPs are printed to the backend terminal and no real email is sent. To intentionally test delivery, select `AUTH_EMAIL_MODE=resend` and configure a test Resend key and verified sender in the ignored `backend/.env`. Never commit credentials.
 
 Generate a local secret in PowerShell with:
 
@@ -90,6 +91,8 @@ npm run dev
 ```
 
 Open the local URL printed by Vite (normally `http://localhost:5173`). The Vite development server proxies `/api` requests to Flask.
+
+For isolated local registration testing, PowerShell startup commands, production WSGI/Vercel configuration, deployment prerequisites, test procedures, and AI integration readiness, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). No hosting provider or backend production URL has been selected.
 
 ## Account and workspace
 

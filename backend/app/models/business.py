@@ -32,6 +32,9 @@ class Business(db.Model):
     customers = db.relationship(
         "Customer", back_populates="business", cascade="all, delete-orphan"
     )
+    suppliers = db.relationship(
+        "Supplier", back_populates="business", cascade="all, delete-orphan"
+    )
     products = db.relationship(
         "Product", back_populates="business", cascade="all, delete-orphan"
     )
@@ -43,3 +46,6 @@ class Business(db.Model):
     sales = db.relationship("Sale", back_populates="business", cascade="all, delete-orphan")
     payments = db.relationship("Payment", back_populates="business", cascade="all, delete-orphan")
     expenses = db.relationship("Expense", back_populates="business", cascade="all, delete-orphan")
+    supplier_purchases = db.relationship(
+        "SupplierPurchase", back_populates="business", cascade="all, delete-orphan"
+    )

@@ -7,7 +7,15 @@ from uuid import uuid4
 from sqlalchemy import func, select
 
 from app import db
-from app.models import Customer, InventoryMovement, Payment, Product, Sale, SaleItem
+from app.models import (
+    Customer,
+    InventoryMovement,
+    Payment,
+    Product,
+    Sale,
+    SaleItem,
+    SaleRefundItem,
+)
 from app.services.auth_service import normalized_datetime
 
 
@@ -161,6 +169,9 @@ def serialize_sale(sale):
         "sale_date": normalized_datetime(sale.sale_date).isoformat(),
         "created_at": normalized_datetime(sale.created_at).isoformat(),
         "updated_at": normalized_datetime(sale.updated_at).isoformat(),
+        "created_by": sale.created_by.display_name if sale.created_by else None,
+        "cancelled_at": normalized_datetime(sale.cancelled_at).isoformat() if sale.cancelled_at else None,
+        "cancellation_reason": sale.cancellation_reason,
         "items": [serialize_sale_item(item) for item in sale.items],
         "payments": [serialize_payment(payment) for payment in sale.payments],
     }
@@ -171,6 +182,7 @@ def serialize_sale_item(item):
         "id": item.id,
         "sale_id": item.sale_id,
         "product_id": item.product_id,
+        "product_type": item.product.type if item.product else None,
         "description": item.description,
         "quantity": format_decimal(item.quantity),
         "unit_price": format_decimal(item.unit_price),
@@ -192,6 +204,14 @@ def serialize_payment(payment):
         "reference": payment.reference,
         "status": payment.status,
         "notes": payment.notes,
+        "created_by": payment.created_by.display_name if payment.created_by else None,
+        "returned_items": [
+            {
+                "sale_item_id": item.sale_item_id,
+                "quantity": format_decimal(item.quantity),
+            }
+            for item in payment.returned_items
+        ],
     }
 
 
@@ -235,6 +255,7 @@ def create_sale(business_id, payload, current_user=None):
         status="pending",
         total_amount=total_amount,
         notes=notes.strip() if isinstance(notes, str) and notes.strip() else None,
+        created_by_id=getattr(current_user, "id", None),
     )
     db.session.add(sale)
     db.session.flush()
@@ -280,12 +301,13 @@ def create_sale(business_id, payload, current_user=None):
                 "reference": payload.get("payment_reference"),
                 "notes": payload.get("payment_notes"),
             },
+            current_user,
         )
     _sync_sale_status(sale)
     return sale
 
 
-def create_payment(sale, payload):
+def create_payment(sale, payload, current_user=None):
     if sale.status in {"cancelled", "refunded"}:
         raise SaleInputError("This sale cannot accept new payments.")
     if not isinstance(payload, dict):
@@ -324,6 +346,7 @@ def create_payment(sale, payload):
         payment_date=parse_payment_date(payload.get("payment_date")),
         reference=reference,
         notes=notes.strip() if isinstance(notes, str) and notes.strip() else None,
+        created_by_id=getattr(current_user, "id", None),
     )
     db.session.add(payment)
     _sync_sale_status(sale)
@@ -338,6 +361,9 @@ def record_refund(sale, payload, current_user=None):
     amount = _decimal(payload.get("amount"), "Refund amount")
     if amount <= 0:
         raise SaleInputError("Refund amount must be greater than zero.")
+    reason = payload.get("reason")
+    if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 500:
+        raise SaleInputError("A refund reason between 1 and 500 characters is required.")
     collected = _paid_total(sale)
     already_refunded = _refund_total(sale)
     if amount > collected - already_refunded:
@@ -354,9 +380,34 @@ def record_refund(sale, payload, current_user=None):
     reference = reference.strip()
     if db.session.execute(select(Payment.id).where(Payment.reference == reference)).scalar_one_or_none():
         raise SaleInputError("A refund with that reference already exists.")
-    notes = payload.get("notes")
-    if notes is not None and (not isinstance(notes, str) or len(notes) > 2000):
-        raise SaleInputError("Refund notes must be text under 2000 characters.")
+    raw_returns = payload.get("return_items", [])
+    if not isinstance(raw_returns, list):
+        raise SaleInputError("Returned items must be a list.")
+    sale_items = {item.id: item for item in sale.items}
+    returned_quantities = {}
+    for raw_item in raw_returns:
+        if not isinstance(raw_item, dict):
+            raise SaleInputError("A returned item is invalid.")
+        sale_item_id = raw_item.get("sale_item_id")
+        sale_item = sale_items.get(sale_item_id)
+        if sale_item is None or sale_item.product is None or sale_item.product.type != "product":
+            raise SaleInputError("A returned item must reference a product in this sale.")
+        if sale_item_id in returned_quantities:
+            raise SaleInputError("Each sale item can appear only once in a refund.")
+        quantity = _quantity(raw_item.get("quantity"), "Returned quantity")
+        returned_before = db.session.scalar(
+            select(func.coalesce(func.sum(SaleRefundItem.quantity), 0))
+            .join(Payment, Payment.id == SaleRefundItem.payment_id)
+            .where(
+                Payment.sale_id == sale.id,
+                Payment.direction == "refund",
+                SaleRefundItem.sale_item_id == sale_item_id,
+            )
+        )
+        available = sale_item.quantity - Decimal(str(returned_before or "0"))
+        if quantity > available:
+            raise SaleInputError("Returned quantity exceeds the quantity sold and not already returned.")
+        returned_quantities[sale_item_id] = quantity
 
     refund = Payment(
         business_id=sale.business_id,
@@ -369,40 +420,42 @@ def record_refund(sale, payload, current_user=None):
         payment_date=parse_payment_date(payload.get("payment_date")),
         reference=reference,
         status="received",
-        notes=notes.strip() if isinstance(notes, str) and notes.strip() else None,
+        notes=reason.strip(),
+        created_by_id=getattr(current_user, "id", None),
     )
     db.session.add(refund)
-
-    total_refunded = already_refunded + amount
-    if total_refunded >= sale.total_amount:
-        for item in sale.items:
-            if item.product is not None and item.product.type == "product":
-                item.product.quantity_on_hand = item.product.quantity_on_hand + item.quantity
-                db.session.add(
-                    InventoryMovement(
-                        business_id=sale.business_id,
-                        product_id=item.product_id,
-                        user_id=getattr(current_user, "id", None),
-                        delta_quantity=item.quantity,
-                        quantity_after=item.product.quantity_on_hand,
-                        unit_cost=item.unit_cost,
-                        reason="refund",
-                        note=sale.reference_number,
-                    )
-                )
+    db.session.flush()
+    for sale_item_id, quantity in returned_quantities.items():
+        sale_item = sale_items[sale_item_id]
+        sale_item.product.quantity_on_hand += quantity
+        db.session.add(SaleRefundItem(
+            payment_id=refund.id,
+            sale_item_id=sale_item_id,
+            quantity=quantity,
+        ))
+        db.session.add(InventoryMovement(
+            business_id=sale.business_id,
+            product_id=sale_item.product_id,
+            user_id=getattr(current_user, "id", None),
+            delta_quantity=quantity,
+            quantity_after=sale_item.product.quantity_on_hand,
+            unit_cost=sale_item.unit_cost,
+            reason="refund",
+            note=reason.strip(),
+        ))
     _sync_sale_status(sale)
     return refund
 
 
 def cancel_sale(sale, reason=None, current_user=None):
     if sale.status == "cancelled":
-        return sale
+        raise SaleInputError("This sale is already cancelled.")
     if sale.status == "refunded":
         raise SaleInputError("A fully refunded sale cannot also be cancelled.")
     if _paid_total(sale) - _refund_total(sale) > 0:
         raise SaleInputError("Refund received payments before cancelling this sale.")
-    if reason is not None and (not isinstance(reason, str) or len(reason) > 500):
-        raise SaleInputError("Cancellation reason must be text under 500 characters.")
+    if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 500:
+        raise SaleInputError("A cancellation reason between 1 and 500 characters is required.")
     for item in sale.items:
         if item.product is not None and item.product.type == "product":
             item.product.quantity_on_hand = item.product.quantity_on_hand + item.quantity
@@ -415,11 +468,13 @@ def cancel_sale(sale, reason=None, current_user=None):
                     quantity_after=item.product.quantity_on_hand,
                     unit_cost=item.unit_cost,
                     reason="cancelled_sale",
-                    note=reason or sale.reference_number,
+                    note=reason.strip(),
                 )
             )
     sale.status = "cancelled"
-    sale.notes = (sale.notes or "") + (f" | {reason.strip()}" if isinstance(reason, str) and reason.strip() else "")
+    sale.cancelled_by_id = getattr(current_user, "id", None)
+    sale.cancelled_at = datetime.now(timezone.utc)
+    sale.cancellation_reason = reason.strip()
     return sale
 
 

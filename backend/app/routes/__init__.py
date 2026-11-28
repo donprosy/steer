@@ -11,6 +11,11 @@ from app.routes.products import products
 from app.routes.reports import reports
 from app.routes.sales import sales
 from app.routes.assistant import assistant
+from app.routes.suppliers import suppliers
+from app.routes.purchases import purchases
+from app.routes.memberships import memberships
+from app.routes.recurring_expenses import recurring_expenses
+from app.routes.audit import stage4_audit
 
 api = Blueprint("api", __name__)
 api.register_blueprint(health)
@@ -22,3 +27,8 @@ api.register_blueprint(sales, url_prefix="/businesses")
 api.register_blueprint(expenses, url_prefix="/businesses")
 api.register_blueprint(reports, url_prefix="/businesses")
 api.register_blueprint(assistant, url_prefix="/businesses")
+api.register_blueprint(suppliers, url_prefix="/businesses")
+api.register_blueprint(purchases, url_prefix="/businesses")
+api.register_blueprint(memberships, url_prefix="/businesses")
+api.register_blueprint(recurring_expenses, url_prefix="/businesses")
+api.register_blueprint(stage4_audit, url_prefix="/businesses")

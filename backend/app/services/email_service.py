@@ -9,14 +9,18 @@ from urllib.request import Request, urlopen
 
 from flask import current_app
 
-from app.services.email_templates import render_notification_email, render_otp_email
+from app.services.email_templates import (
+    render_invitation_email,
+    render_notification_email,
+    render_otp_email,
+)
 
 
 class EmailDeliveryError(RuntimeError):
     """Raised when an account email cannot be delivered."""
 
 
-def send_account_token(user, purpose, code):
+def send_account_token(user, purpose, code, delivery_context=None):
     """Deliver an account OTP through the selected development or email transport."""
     test_sender = current_app.config.get("AUTH_EMAIL_SENDER")
     if test_sender is not None:
@@ -28,15 +32,27 @@ def send_account_token(user, purpose, code):
             raise EmailDeliveryError(
                 "Console authentication email is available only in development."
             )
+        purpose_label = delivery_context or {
+            "email_verification": "Account email verification",
+            "login_otp": "Login OTP verification",
+            "password_reset": "Password recovery OTP",
+        }.get(purpose, purpose.replace("_", " ").title())
         current_app.logger.warning(
-            "DEV ONLY authentication code for %s (%s): %s",
+            "STEER DEVELOPMENT OTP | Purpose: %s | Account: %s | Code: %s | "
+            "Expires in: %s minutes",
+            purpose_label,
             user.email,
-            purpose,
             code,
+            current_app.config["AUTH_OTP_MINUTES"],
         )
         return
 
-    subject, text, html = render_otp_email(user.display_name, purpose, code)
+    subject, text, html = render_otp_email(
+        user.display_name,
+        purpose,
+        code,
+        current_app.config["AUTH_OTP_MINUTES"],
+    )
     if current_app.config.get("AUTH_EMAIL_MODE") == "smtp":
         _send_message(user.email, subject, text, html)
     else:
@@ -49,6 +65,34 @@ def send_account_notification(user, notification):
         user.display_name, notification
     )
     _send_message(user.email, subject, text, html)
+
+
+def send_business_invitation_email(recipient, business_name, role, acceptance_url):
+    mode = current_app.config.get("AUTH_EMAIL_MODE")
+    if mode == "console":
+        if current_app.config.get("APP_ENV") != "development":
+            raise EmailDeliveryError(
+                "Console invitations are available only in development."
+            )
+        current_app.logger.warning(
+            "STEER DEVELOPMENT INVITATION | Recipient: %s | Business: %s | "
+            "Role: %s | Link: %s",
+            recipient,
+            business_name,
+            role,
+            acceptance_url,
+        )
+        return
+
+    subject, text, html = render_invitation_email(
+        business_name, role, acceptance_url
+    )
+    if mode == "smtp":
+        _send_message(recipient, subject, text, html)
+    elif mode == "resend":
+        _send_resend_message(recipient, subject, text, html)
+    else:
+        raise EmailDeliveryError("Authentication email mode is not configured.")
 
 
 def _send_message(recipient, subject, text, html):
@@ -89,14 +133,14 @@ def _send_message(recipient, subject, text, html):
 def _send_resend_message(recipient, subject, text, html):
     config = current_app.config
     api_key = config.get("RESEND_API_KEY")
-    sender_address = config.get("MAIL_DEFAULT_SENDER") or config.get("MAIL_FROM")
-    if not api_key or not sender_address:
+    sender = config.get("AUTH_EMAIL_FROM")
+    if not api_key or not sender:
         raise EmailDeliveryError(
-            "Resend API key and verified sender address must be configured."
+            "Resend API key and AUTH_EMAIL_FROM must be configured."
         )
 
     message = {
-        "from": formataddr((config.get("MAIL_SENDER_NAME", "STEER"), sender_address)),
+        "from": sender,
         "to": [recipient],
         "subject": subject,
         "text": text,
@@ -114,8 +158,22 @@ def _send_resend_message(recipient, subject, text, html):
     try:
         with urlopen(request, timeout=15) as response:
             if response.status >= 400:
+                current_app.logger.error(
+                    "Resend email delivery returned HTTP status %s.",
+                    response.status,
+                )
                 raise EmailDeliveryError("Resend could not deliver the account email.")
-    except (HTTPError, URLError, OSError, TimeoutError) as error:
+    except HTTPError as error:
+        current_app.logger.error(
+            "Resend rejected an account email with HTTP status %s.",
+            error.code,
+        )
+        raise EmailDeliveryError("Resend could not deliver the account email.") from error
+    except (URLError, OSError, TimeoutError) as error:
+        current_app.logger.error(
+            "Resend account email request failed (%s).",
+            type(error).__name__,
+        )
         raise EmailDeliveryError("Resend could not deliver the account email.") from error
 
 

@@ -59,11 +59,11 @@ def _require_email_delivery_configuration():
         and current_app.config.get("AUTH_EMAIL_MODE") == "console"
     ):
         return None
-    sender = current_app.config.get("MAIL_DEFAULT_SENDER") or current_app.config.get(
-        "MAIL_FROM"
-    )
     mode = current_app.config.get("AUTH_EMAIL_MODE")
     if mode == "smtp":
+        sender = current_app.config.get("MAIL_DEFAULT_SENDER") or current_app.config.get(
+            "MAIL_FROM"
+        )
         configured = all(
             (
                 current_app.config.get("MAIL_SERVER"),
@@ -74,8 +74,13 @@ def _require_email_delivery_configuration():
                 != current_app.config.get("MAIL_USE_SSL"),
             )
         )
+    elif mode == "resend":
+        configured = bool(
+            current_app.config.get("RESEND_API_KEY")
+            and current_app.config.get("AUTH_EMAIL_FROM")
+        )
     else:
-        configured = bool(current_app.config.get("RESEND_API_KEY") and sender)
+        configured = False
     if not configured:
         return error_response(
             "email_delivery_unavailable",
@@ -85,9 +90,9 @@ def _require_email_delivery_configuration():
     return None
 
 
-def _deliver_auth_token(user, purpose, raw_token):
+def _deliver_auth_token(user, purpose, raw_token, delivery_context=None):
     try:
-        send_account_token(user, purpose, raw_token)
+        send_account_token(user, purpose, raw_token, delivery_context)
     except EmailDeliveryError as error:
         logger.error("Account email delivery failed (%s).", type(error).__name__)
         return False
@@ -213,7 +218,12 @@ def request_verification():
             return _otp_cooldown_response()
         try:
             code = issue_auth_token(user, EMAIL_VERIFICATION)
-            if not _deliver_auth_token(user, EMAIL_VERIFICATION, code):
+            if not _deliver_auth_token(
+                user,
+                EMAIL_VERIFICATION,
+                code,
+                delivery_context="Verification code resend",
+            ):
                 db.session.rollback()
                 return error_response(
                     "email_delivery_failed",
@@ -396,7 +406,9 @@ def resend_login_otp():
 
     try:
         new_challenge_id, code = issue_login_otp(user, token.remember_me)
-        if not _deliver_auth_token(user, LOGIN_OTP, code):
+        if not _deliver_auth_token(
+            user, LOGIN_OTP, code, delivery_context="Login OTP resend"
+        ):
             db.session.rollback()
             return error_response(
                 "email_delivery_failed",

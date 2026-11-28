@@ -18,6 +18,7 @@ from app.services.sale_service import (
     record_refund,
     serialize_sale,
 )
+from app.services.audit_service import record_audit_event
 
 sales = Blueprint("sales", __name__)
 logger = logging.getLogger(__name__)
@@ -36,7 +37,9 @@ def _request_payload():
 
 def _find_sale(business_id, sale_id):
     return db.session.execute(
-        select(Sale).where(Sale.business_id == business_id, Sale.id == sale_id)
+        select(Sale)
+        .where(Sale.business_id == business_id, Sale.id == sale_id)
+        .with_for_update()
     ).scalar_one_or_none()
 
 
@@ -112,6 +115,17 @@ def list_sales(business_id):
 def create_sale_route(business_id):
     try:
         sale = create_sale(business_id, _request_payload(), g.current_user)
+        record_audit_event(
+            business_id,
+            g.current_user,
+            "sale.created",
+            "sale",
+            sale.id,
+            new={
+                "reference_number": sale.reference_number,
+                "total_amount": str(sale.total_amount),
+            },
+        )
         db.session.commit()
     except SaleInputError as exc:
         db.session.rollback()
@@ -146,6 +160,11 @@ def update_sale(business_id, sale_id):
         return error_response("validation_error", f"Unsupported sale field: {sorted(unknown)[0]}.", 400)
     if not payload:
         return error_response("validation_error", "Provide at least one sale field to update.", 400)
+    previous = {
+        "customer_id": sale.customer_id,
+        "notes": sale.notes,
+        "sale_date": sale.sale_date.isoformat(),
+    }
     if "customer_id" in payload:
         customer_id = payload["customer_id"]
         if customer_id in (None, ""):
@@ -173,6 +192,11 @@ def update_sale(business_id, sale_id):
             sale.sale_date = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
             return error_response("validation_error", "Sale date must be an ISO 8601 date string.", 400)
+    record_audit_event(
+        business_id, g.current_user, "sale.updated", "sale", sale.id,
+        previous=previous,
+        new={"customer_id": sale.customer_id, "notes": sale.notes, "sale_date": sale.sale_date.isoformat()},
+    )
     db.session.commit()
     return jsonify({"sale": serialize_sale(sale)})
 
@@ -184,7 +208,11 @@ def add_payment(business_id, sale_id):
     if sale is None:
         return error_response("sale_not_found", "Sale not found.", 404)
     try:
-        payment = create_payment(sale, _request_payload())
+        payment = create_payment(sale, _request_payload(), g.current_user)
+        record_audit_event(
+            business_id, g.current_user, "sale.payment_received", "sale", sale.id,
+            new={"amount": str(payment.amount), "reference": payment.reference},
+        )
         db.session.commit()
     except SaleInputError as exc:
         db.session.rollback()
@@ -204,6 +232,11 @@ def record_refund_route(business_id, sale_id):
         return error_response("sale_not_found", "Sale not found.", 404)
     try:
         refund = record_refund(sale, _request_payload(), g.current_user)
+        record_audit_event(
+            business_id, g.current_user, "sale.refunded", "sale", sale.id,
+            reason=refund.notes,
+            new={"amount": str(refund.amount), "reference": refund.reference},
+        )
         db.session.commit()
     except SaleInputError as exc:
         db.session.rollback()
@@ -224,6 +257,15 @@ def cancel_sale_route(business_id, sale_id):
     try:
         payload = _request_payload()
         cancel_sale(sale, payload.get("reason"), g.current_user)
+        record_audit_event(
+            business_id, g.current_user, "sale.cancelled", "sale", sale.id,
+            reason=payload.get("reason"),
+            previous={"status": "active", "notes": sale.notes},
+            new={
+                "status": "cancelled",
+                "cancellation_reason": sale.cancellation_reason,
+            },
+        )
         db.session.commit()
     except SaleInputError as exc:
         db.session.rollback()

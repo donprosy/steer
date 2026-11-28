@@ -4,6 +4,7 @@ import AccountActionPage from "./pages/AccountActionPage.jsx";
 import AuthPage from "./pages/AuthPage.jsx";
 import DashboardPage from "./pages/DashboardPage.jsx";
 import LandingPage from "./pages/LandingPage.jsx";
+import InvitationAcceptPage from "./pages/InvitationAcceptPage.jsx";
 import { Brand } from "./components/UI.jsx";
 import { AuthProvider, useAuth } from "./context/AuthContext.jsx";
 import "./styles/global.css";
@@ -45,9 +46,29 @@ function AppContent() {
       user &&
       (path === "/login" || path === "/register")
     ) {
+      const invitationToken = sessionStorage.getItem("steerPendingInvitationToken");
+      if (invitationToken) {
+        navigate(`/accept-invitation?token=${encodeURIComponent(invitationToken)}`);
+        return;
+      }
       navigate("/app/overview");
     }
   }, [path, loading, user, navigate]);
+
+  if (path === "/accept-invitation") {
+    return (
+      <InvitationAcceptPage
+        user={user}
+        loading={loading}
+        navigate={navigate}
+        onAccepted={async (businessId) => {
+          setSelectedBusinessId(businessId);
+          await refreshUser();
+        }}
+        onLogout={logout}
+      />
+    );
+  }
 
   if (path === "/login" || path === "/register" || path === "/forgot-password") {
     return <AuthPage key={path} mode={path.slice(1)} navigate={navigate} />;

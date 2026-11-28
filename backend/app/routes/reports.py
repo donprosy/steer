@@ -9,7 +9,15 @@ from flask import Blueprint, Response, jsonify, request
 from sqlalchemy import func, select
 
 from app import db
-from app.models import Customer, Expense, Payment, Product, Sale, SaleItem
+from app.models import (
+    Customer,
+    Expense,
+    Payment,
+    Product,
+    Sale,
+    SaleItem,
+    SupplierPurchase,
+)
 from app.security import require_business_role
 from app.services.date_range import parse_date_range
 from app.services.financial_service import format_money, summarize_business_finances
@@ -65,6 +73,7 @@ def _financial_trend(business_id, start_date, end_date):
         select(func.date(Expense.expense_date), func.sum(Expense.amount))
         .where(
             Expense.business_id == business_id,
+            Expense.is_voided.is_(False),
             Expense.expense_date >= start_date,
             Expense.expense_date <= end_date,
         )
@@ -120,6 +129,21 @@ def dashboard_summary(business_id):
         )
     )
     summary["inventory_units"] = format(Decimal(str(inventory_units or "0")).normalize(), "f")
+    inventory_value = db.session.scalar(
+        select(
+            func.coalesce(
+                func.sum(Product.quantity_on_hand * Product.purchase_cost), 0
+            )
+        ).where(
+            Product.business_id == business_id,
+            Product.type == "product",
+            Product.is_active.is_(True),
+            Product.is_archived.is_(False),
+        )
+    )
+    summary["inventory_value_estimate"] = format_money(
+        Decimal(str(inventory_value or "0"))
+    )
     summary["out_of_stock_count"] = db.session.scalar(
         select(func.count()).select_from(Product).where(
             Product.business_id == business_id,
@@ -140,6 +164,7 @@ def dashboard_summary(business_id):
         select(Expense)
         .where(
             Expense.business_id == business_id,
+            Expense.is_voided.is_(False),
             Expense.expense_date >= start_date,
             Expense.expense_date <= end_date,
         )
@@ -244,13 +269,14 @@ def sales_reports(business_id):
         "sales", "expenses", "inventory", "customers", "customer", "payments",
         "payment", "receivables", "receivable", "products", "product_performance",
         "product-performance", "profit_loss",
+        "supplier_purchases", "supplier-purchases",
     }
     if report_type not in supported_types:
         return error_response("validation_error", "Unsupported report type.", 400)
     if report_type == "expenses":
         rows = db.session.execute(
             select(Expense)
-            .where(Expense.business_id == business_id, Expense.expense_date >= start_date, Expense.expense_date <= end_date)
+            .where(Expense.business_id == business_id, Expense.is_voided.is_(False), Expense.expense_date >= start_date, Expense.expense_date <= end_date)
             .order_by(Expense.expense_date.desc())
         ).scalars().all()
         payload = {
@@ -288,6 +314,34 @@ def sales_reports(business_id):
             "items": [
                 {"metric": label, "amount": summary[key]}
                 for key, label in labels.items()
+            ],
+        })
+    if report_type in {"supplier_purchases", "supplier-purchases"}:
+        rows = db.session.execute(
+            select(SupplierPurchase)
+            .where(
+                SupplierPurchase.business_id == business_id,
+                SupplierPurchase.purchase_date >= start_date,
+                SupplierPurchase.purchase_date <= end_date,
+            )
+            .order_by(SupplierPurchase.purchase_date.desc())
+        ).scalars().all()
+        return jsonify({
+            "business_id": business_id,
+            "type": "supplier_purchases",
+            "items": [
+                {
+                    "id": row.reference_number,
+                    "supplier": row.supplier.full_name,
+                    "total_amount": format_money(row.total_amount),
+                    "amount_paid": format_money(row.amount_paid),
+                    "outstanding_balance": format_money(
+                        max(Decimal("0.00"), row.total_amount - row.amount_paid)
+                    ),
+                    "status": row.status,
+                    "date": row.purchase_date.isoformat(),
+                }
+                for row in rows
             ],
         })
     if report_type == "inventory":
@@ -401,6 +455,14 @@ def export_report_csv(business_id):
         "product_performance": ("name", "units_sold", "revenue"),
         "product-performance": ("name", "units_sold", "revenue"),
         "profit_loss": ("metric", "amount"),
+        "supplier_purchases": (
+            "id", "supplier", "total_amount", "amount_paid",
+            "outstanding_balance", "status", "date",
+        ),
+        "supplier-purchases": (
+            "id", "supplier", "total_amount", "amount_paid",
+            "outstanding_balance", "status", "date",
+        ),
     }[report_type]
     output = StringIO()
     writer = csv.writer(output, lineterminator="\r\n")

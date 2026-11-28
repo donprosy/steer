@@ -56,6 +56,19 @@ def request_password_code(client, csrf_headers, email="owner@example.com"):
     )
 
 
+def console_otp(caplog, purpose, email):
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("STEER DEVELOPMENT OTP |")
+    ]
+    assert messages
+    message = messages[-1]
+    assert f"Purpose: {purpose}" in message
+    assert f"Account: {email}" in message
+    return message.split(" | Code: ", 1)[1].split(" | Expires in:", 1)[0]
+
+
 def test_registration_verification_login_session_and_logout(
     app, client, csrf_headers, sent_account_emails
 ):
@@ -136,8 +149,11 @@ def test_development_console_delivery_supports_registration_and_login(
     registration = register_account(client, csrf_headers)
     assert registration.status_code == 202
     assert "printed in the backend terminal" in registration.get_json()["message"]
-    verification_code = caplog.records[-1].getMessage().rsplit(" ", 1)[-1]
+    verification_code = console_otp(
+        caplog, "Account email verification", "owner@example.com"
+    )
     assert len(verification_code) == 6 and verification_code.isdigit()
+    assert verification_code not in registration.get_data(as_text=True)
     assert verify_account(
         client, csrf_headers, "owner@example.com", verification_code
     ).status_code == 200
@@ -151,19 +167,112 @@ def test_development_console_delivery_supports_registration_and_login(
     )
     assert login.status_code == 202
     assert "printed in the backend terminal" in login.get_json()["message"]
-    login_code = caplog.records[-1].getMessage().rsplit(" ", 1)[-1]
+    login_code = console_otp(caplog, "Login OTP verification", "owner@example.com")
     assert len(login_code) == 6 and login_code.isdigit()
+    assert login_code not in login.get_data(as_text=True)
+
+    old_challenge_id = login.get_json()["challenge_id"]
+    with app.app_context():
+        token = db.session.get(AuthToken, old_challenge_id)
+        token.created_at = (
+            utc_now() - timedelta(seconds=app.config["AUTH_OTP_RESEND_SECONDS"] + 1)
+        ).replace(tzinfo=None)
+        db.session.commit()
+
+    caplog.clear()
+    resent = client.post(
+        f"{AUTH_URL}/otp/resend",
+        headers=csrf_headers,
+        json={"challenge_id": old_challenge_id},
+    )
+    assert resent.status_code == 202
+    login_code = console_otp(caplog, "Login OTP resend", "owner@example.com")
+    assert "code" not in resent.get_json()
+    assert client.post(
+        f"{AUTH_URL}/otp/verify",
+        headers=csrf_headers,
+        json={"challenge_id": old_challenge_id, "code": login_code},
+    ).status_code == 400
 
     completed = client.post(
         f"{AUTH_URL}/otp/verify",
         headers=csrf_headers,
         json={
-            "challenge_id": login.get_json()["challenge_id"],
+            "challenge_id": resent.get_json()["challenge_id"],
             "code": login_code,
         },
     )
     assert completed.status_code == 200
     assert client.get(f"{AUTH_URL}/me").status_code == 200
+
+
+def test_development_defaults_to_console_when_mode_is_unset(monkeypatch):
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "load_dotenv", lambda: None)
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.delenv("AUTH_EMAIL_MODE", raising=False)
+
+    application = app_module.create_app(
+        {
+            "APP_ENV": "development",
+            "SECRET_KEY": "test-secret-key-that-is-at-least-32-bytes",
+            "SQLALCHEMY_DATABASE_URI": "sqlite://",
+            "RATELIMIT_ENABLED": False,
+        }
+    )
+
+    assert application.config["AUTH_EMAIL_MODE"] == "console"
+
+
+def test_console_verification_resend_logs_context_and_uses_new_code(
+    app, client, csrf_headers, caplog, monkeypatch
+):
+    from app.services import auth_service
+
+    codes = iter(("123456", "654321"))
+    monkeypatch.setattr(auth_service, "generate_otp", lambda: next(codes))
+    app.config.update(
+        APP_ENV="development",
+        AUTH_EMAIL_SENDER=None,
+        AUTH_EMAIL_MODE="console",
+        RESEND_API_KEY=None,
+        MAIL_FROM=None,
+        MAIL_DEFAULT_SENDER=None,
+    )
+
+    registration = register_account(client, csrf_headers)
+    assert registration.status_code == 202
+    first_code = console_otp(
+        caplog, "Account email verification", "owner@example.com"
+    )
+
+    with app.app_context():
+        token = db.session.execute(select(AuthToken)).scalar_one()
+        token.created_at = (
+            utc_now() - timedelta(seconds=app.config["AUTH_OTP_RESEND_SECONDS"] + 1)
+        ).replace(tzinfo=None)
+        db.session.commit()
+
+    caplog.clear()
+    resent = client.post(
+        f"{AUTH_URL}/verification-requests",
+        headers=csrf_headers,
+        json={"email": "owner@example.com"},
+    )
+    assert resent.status_code == 202
+    resent_code = console_otp(
+        caplog, "Verification code resend", "owner@example.com"
+    )
+    assert len(resent_code) == 6 and resent_code.isdigit()
+    assert resent_code not in resent.get_data(as_text=True)
+    assert resent_code != first_code
+    assert verify_account(
+        client, csrf_headers, "owner@example.com", first_code
+    ).status_code == 400
+    assert verify_account(
+        client, csrf_headers, "owner@example.com", resent_code
+    ).status_code == 200
 
 
 def test_console_auth_email_is_rejected_outside_development():
@@ -177,6 +286,26 @@ def test_console_auth_email_is_rejected_outside_development():
                 "AUTH_EMAIL_MODE": "console",
             }
         )
+
+
+def test_console_delivery_does_not_log_outside_development(app, caplog):
+    from types import SimpleNamespace
+
+    from app.services.email_service import EmailDeliveryError, send_account_token
+
+    app.config.update(
+        APP_ENV="production",
+        AUTH_EMAIL_MODE="console",
+        AUTH_EMAIL_SENDER=None,
+    )
+    with app.app_context(), pytest.raises(EmailDeliveryError):
+        send_account_token(
+            SimpleNamespace(email="owner@example.com"),
+            EMAIL_VERIFICATION,
+            "123456",
+        )
+
+    assert "123456" not in caplog.text
 
 
 def test_registration_rejects_duplicates_invalid_email_and_invalid_password(
@@ -247,7 +376,8 @@ def test_account_otp_uses_resend_api_and_html_template(app, monkeypatch):
     app.config.update(
         AUTH_EMAIL_SENDER=None,
         RESEND_API_KEY="test-resend-key",
-        MAIL_FROM="noreply@example.test",
+        AUTH_EMAIL_FROM="STEER <noreply@steer.com.ng>",
+        AUTH_OTP_MINUTES=7,
     )
 
     with app.app_context():
@@ -261,9 +391,62 @@ def test_account_otp_uses_resend_api_and_html_template(app, monkeypatch):
     assert captured["authorization"] == "Bearer test-resend-key"
     assert captured["timeout"] == 15
     assert captured["message"]["to"] == ["owner@example.test"]
-    assert captured["message"]["from"] == "STEER <noreply@example.test>"
+    assert captured["message"]["from"] == "STEER <noreply@steer.com.ng>"
     assert "012345" in captured["message"]["html"]
-    assert "expires in <strong>10 minutes</strong>" in captured["message"]["html"]
+    assert "Your Steer Verification Code" in captured["message"]["html"]
+    assert "expires in <strong>7 minutes</strong>" in captured["message"]["html"]
+    assert "expires in 7 minutes" in captured["message"]["text"]
+
+
+def test_registration_fails_safely_when_resend_rejects_email(
+    app, client, csrf_headers, monkeypatch, caplog
+):
+    from urllib.error import HTTPError
+
+    from app.services import email_service
+
+    app.config.update(
+        AUTH_EMAIL_SENDER=None,
+        AUTH_EMAIL_MODE="resend",
+        RESEND_API_KEY="test-resend-key",
+        AUTH_EMAIL_FROM="STEER <noreply@steer.com.ng>",
+    )
+
+    def reject_request(request, timeout):
+        raise HTTPError(request.full_url, 422, "rejected", {}, None)
+
+    monkeypatch.setattr(email_service, "urlopen", reject_request)
+    response = register_account(client, csrf_headers)
+
+    assert response.status_code == 503
+    assert response.get_json()["error"]["code"] == "email_delivery_failed"
+    assert "test-resend-key" not in response.get_data(as_text=True)
+    assert "code" not in response.get_json()
+    assert "HTTP status 422" in caplog.text
+    assert "012345" not in caplog.text
+
+    with app.app_context():
+        assert db.session.execute(select(User)).scalars().all() == []
+        assert db.session.execute(select(AuthToken)).scalars().all() == []
+
+
+def test_resend_configuration_is_required_before_registration(
+    app, client, csrf_headers
+):
+    app.config.update(
+        AUTH_EMAIL_SENDER=None,
+        AUTH_EMAIL_MODE="resend",
+        RESEND_API_KEY=None,
+        AUTH_EMAIL_FROM="",
+    )
+
+    response = register_account(client, csrf_headers)
+
+    assert response.status_code == 503
+    assert response.get_json()["error"]["code"] == "email_delivery_unavailable"
+    assert "code" not in response.get_json()
+    with app.app_context():
+        assert db.session.execute(select(User)).scalars().all() == []
 
 
 def test_account_otp_uses_authenticated_smtp_when_selected(app, monkeypatch):
@@ -603,6 +786,7 @@ def test_verification_and_otp_generation_endpoints_are_rate_limited():
             "SECRET_KEY": "otp-rate-limit-test-secret-that-is-long-enough",
             "SQLALCHEMY_DATABASE_URI": "sqlite://",
             "TESTING": True,
+            "AUTH_EMAIL_MODE": "resend",
             "RATELIMIT_ENABLED": True,
         }
     )
@@ -843,6 +1027,7 @@ def test_registration_rate_limit_is_enforced():
             "SECRET_KEY": "rate-limit-test-secret-that-is-32-bytes",
             "SQLALCHEMY_DATABASE_URI": "sqlite://",
             "TESTING": True,
+            "AUTH_EMAIL_MODE": "resend",
             "RATELIMIT_ENABLED": True,
         }
     )
@@ -864,19 +1049,23 @@ def test_registration_rate_limit_is_enforced():
         db.drop_all()
 
 
-def test_production_rejects_smtp_without_tls(monkeypatch):
+def test_production_rejects_smtp_delivery(monkeypatch):
     from app import create_app
 
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("SECRET_KEY", "a-production-secret-key-that-is-long-enough")
     monkeypatch.setenv("RESEND_API_KEY", "test-resend-key")
+    monkeypatch.setenv("AUTH_EMAIL_MODE", "smtp")
 
-    with pytest.raises(RuntimeError, match="SMTP delivery must use TLS"):
+    with pytest.raises(RuntimeError, match="Production authentication email must use Resend"):
         create_app(
             {
                 "SQLALCHEMY_DATABASE_URI": "sqlite://",
                 "RATELIMIT_STORAGE_URI": "redis://localhost:6379/0",
+                "AUTH_EMAIL_MODE": "smtp",
                 "MAIL_SERVER": "smtp.example.test",
+                "MAIL_USERNAME": "test-user",
+                "MAIL_PASSWORD": "test-password",
                 "MAIL_FROM": "noreply@example.test",
                 "MAIL_USE_TLS": False,
                 "PUBLIC_APP_URL": "https://business.example.test",

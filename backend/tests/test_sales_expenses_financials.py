@@ -66,7 +66,11 @@ def test_sales_payments_and_refunds_are_recorded_for_business(client, app, csrf_
         refund_response = client.post(
             f"/api/v1/businesses/{business_id}/sales/{sale_id}/refunds",
             headers=headers,
-            json={"amount": "50.00", "method": "cash"},
+            json={
+                "amount": "50.00",
+                "method": "cash",
+                "reason": "Customer returned a damaged item",
+            },
         )
         assert refund_response.status_code == 200
         cancel_paid_sale = client.post(
@@ -102,12 +106,23 @@ def test_full_refund_reverses_sale_stock_and_financial_totals(client, app):
             },
         )
         assert created.status_code == 201
-        sale_id = created.get_json()["sale"]["id"]
+        created_sale = created.get_json()["sale"]
+        sale_id = created_sale["id"]
 
         refund = client.post(
             f"/api/v1/businesses/{business_id}/sales/{sale_id}/refunds",
             headers=headers,
-            json={"amount": "500.00", "method": "cash"},
+            json={
+                "amount": "500.00",
+                "method": "cash",
+                "reason": "Customer returned all items",
+                "return_items": [
+                    {
+                        "sale_item_id": created_sale["items"][0]["id"],
+                        "quantity": created_sale["items"][0]["quantity"],
+                    }
+                ],
+            },
         )
         assert refund.status_code == 200
         detail = client.get(f"/api/v1/businesses/{business_id}/sales/{sale_id}")
@@ -181,6 +196,30 @@ def test_expense_and_dashboard_summary_are_business_scoped(client, app, csrf_hea
         expenses_response = client.get(f"/api/v1/businesses/{business_id}/expenses", headers={"X-CSRFToken": csrf})
         assert expenses_response.status_code == 200
         assert expenses_response.get_json()["expenses"]
+        expense_id = expense.id
+
+        missing_reason = client.delete(
+            f"/api/v1/businesses/{business_id}/expenses/{expense_id}",
+            headers=headers,
+            json={"reason": ""},
+        )
+        assert missing_reason.status_code == 400
+        voided = client.delete(
+            f"/api/v1/businesses/{business_id}/expenses/{expense_id}",
+            headers=headers,
+            json={"reason": "Recorded twice"},
+        )
+        assert voided.status_code == 200
+        assert voided.get_json()["message"] == "Expense voided."
+        assert client.get(
+            f"/api/v1/businesses/{business_id}/expenses",
+            headers=headers,
+        ).get_json()["expenses"] == []
+        with app.app_context():
+            expense_record = db.session.get(Expense, expense_id)
+            assert expense_record.is_voided is True
+            assert expense_record.void_reason == "Recorded twice"
+            assert expense_record.voided_by_id == user_id
 
 
 def test_sales_search_pagination_and_custom_date_range(client, app):

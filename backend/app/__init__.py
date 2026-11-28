@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 from flask import Flask, request
 from flask_sqlalchemy import SQLAlchemy
 from flask_wtf.csrf import CSRFError
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 db = SQLAlchemy()
 
@@ -23,11 +24,10 @@ def create_app(test_config=None):
     ).strip().lower()
     auth_email_mode = test_config.get("AUTH_EMAIL_MODE")
     if auth_email_mode is None:
-        auth_email_mode = (
-            os.environ.get("AUTH_EMAIL_MODE", "resend")
-            if configured_environment == "development"
-            else "resend"
+        default_email_mode = (
+            "console" if configured_environment == "development" else "resend"
         )
+        auth_email_mode = os.environ.get("AUTH_EMAIL_MODE", default_email_mode)
     secret_key = os.environ.get("SECRET_KEY", test_config.get("SECRET_KEY"))
     if not secret_key or secret_key == "replace-this-local-development-secret":
         if app_environment in {"production", "prod"}:
@@ -43,8 +43,8 @@ def create_app(test_config=None):
     app.config.from_mapping(
         APP_ENV=app_environment,
         SECRET_KEY=secret_key,
-        SQLALCHEMY_DATABASE_URI=os.environ.get(
-            "DATABASE_URL", "sqlite:///don_prosy.db"
+        SQLALCHEMY_DATABASE_URI=_normalize_database_url(
+            os.environ.get("DATABASE_URL", "sqlite:///don_prosy.db")
         ),
         SQLALCHEMY_TRACK_MODIFICATIONS=False,
         SESSION_COOKIE_NAME="dpbm_csrf",
@@ -75,6 +75,7 @@ def create_app(test_config=None):
             os.environ.get("MAIL_DEFAULT_SENDER")
             or os.environ.get("MAIL_FROM")
         ),
+        AUTH_EMAIL_FROM=os.environ.get("AUTH_EMAIL_FROM", ""),
         MAIL_SENDER_NAME=os.environ.get(
             "MAIL_SENDER_NAME", "STEER"
         ),
@@ -83,6 +84,9 @@ def create_app(test_config=None):
         AUTH_EMAIL_MODE=str(auth_email_mode).strip().lower(),
         RATELIMIT_STORAGE_URI=os.environ.get("RATELIMIT_STORAGE_URI", "memory://"),
         RATELIMIT_ENABLED=app_environment != "testing",
+        PROXY_FIX_X_FOR=int(os.environ.get("PROXY_FIX_X_FOR", "0")),
+        PROXY_FIX_X_PROTO=int(os.environ.get("PROXY_FIX_X_PROTO", "0")),
+        PROXY_FIX_X_HOST=int(os.environ.get("PROXY_FIX_X_HOST", "0")),
         AI_API_KEY=os.environ.get("AI_API_KEY"),
         AI_BASE_URL=os.environ.get("AI_BASE_URL"),
         AI_MODEL=os.environ.get("AI_MODEL"),
@@ -101,8 +105,26 @@ def create_app(test_config=None):
     )
 
     app.config.update(test_config)
+    app.config["SQLALCHEMY_DATABASE_URI"] = _normalize_database_url(
+        app.config["SQLALCHEMY_DATABASE_URI"]
+    )
 
     _validate_security_configuration(app)
+    proxy_hops = (
+        app.config["PROXY_FIX_X_FOR"],
+        app.config["PROXY_FIX_X_PROTO"],
+        app.config["PROXY_FIX_X_HOST"],
+    )
+    if any(hops < 0 for hops in proxy_hops):
+        raise RuntimeError("Proxy header hop counts must be zero or greater.")
+    if any(proxy_hops):
+        app.wsgi_app = ProxyFix(
+            app.wsgi_app,
+            x_for=proxy_hops[0],
+            x_proto=proxy_hops[1],
+            x_host=proxy_hops[2],
+        )
+
     os.makedirs(app.instance_path, exist_ok=True)
     db.init_app(app)
 
@@ -138,6 +160,15 @@ def create_app(test_config=None):
     return app
 
 
+def _normalize_database_url(url):
+    """Use the installed psycopg 3 driver for common PostgreSQL URL schemes."""
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://"):]
+    return url
+
+
 def _validate_security_configuration(app):
     """Reject production configurations that would weaken auth guarantees."""
     email_mode = app.config.get("AUTH_EMAIL_MODE", "resend")
@@ -147,6 +178,8 @@ def _validate_security_configuration(app):
         raise RuntimeError("Console authentication email is available only in development.")
 
     if app.config["APP_ENV"] in {"production", "prod"}:
+        if email_mode != "resend":
+            raise RuntimeError("Production authentication email must use Resend.")
         secret_key = app.config.get("SECRET_KEY", "")
         if len(secret_key) < 32 or secret_key == "replace-this-local-development-secret":
             raise RuntimeError("Production SECRET_KEY must be a strong random value.")
@@ -155,25 +188,18 @@ def _validate_security_configuration(app):
                 "Production rate limiting requires shared storage; configure "
                 "RATELIMIT_STORAGE_URI."
             )
-        sender = app.config.get("MAIL_DEFAULT_SENDER") or app.config.get("MAIL_FROM")
-        if email_mode == "resend" and (
-            not app.config.get("RESEND_API_KEY") or not sender
-        ):
+        sender = app.config.get("AUTH_EMAIL_FROM", "").strip()
+        if not app.config.get("RESEND_API_KEY") or not sender:
             raise RuntimeError(
-                "Production Resend authentication email requires RESEND_API_KEY and MAIL_DEFAULT_SENDER."
+                "Production Resend authentication email requires RESEND_API_KEY and AUTH_EMAIL_FROM."
             )
-        if email_mode == "smtp":
-            if not all(
-                (
-                    app.config.get("MAIL_SERVER"),
-                    sender,
-                    app.config.get("MAIL_USERNAME"),
-                    app.config.get("MAIL_PASSWORD"),
-                )
-            ):
-                raise RuntimeError(
-                    "Production SMTP authentication email requires MAIL_SERVER, MAIL_USERNAME, MAIL_PASSWORD, and MAIL_DEFAULT_SENDER."
-                )
+        from email.utils import parseaddr
+
+        sender_address = parseaddr(sender)[1]
+        if not sender_address or sender_address.rsplit("@", 1)[-1].lower() != "steer.com.ng":
+            raise RuntimeError(
+                "Production AUTH_EMAIL_FROM must use an address on the verified steer.com.ng domain."
+            )
         if app.config.get("MAIL_SERVER"):
             if app.config.get("MAIL_USE_TLS") == app.config.get("MAIL_USE_SSL"):
                 raise RuntimeError(
@@ -187,6 +213,13 @@ def _validate_security_configuration(app):
                 )
         if not app.config.get("PUBLIC_APP_URL", "").startswith("https://"):
             raise RuntimeError("Production PUBLIC_APP_URL must use HTTPS.")
+        if not str(app.config.get("SQLALCHEMY_DATABASE_URI", "")).startswith(
+            "postgresql+psycopg://"
+        ):
+            raise RuntimeError(
+                "Production requires a PostgreSQL DATABASE_URL using the psycopg driver; "
+                "SQLite is for local development and tests."
+            )
 
 
 def _env_bool(name, default):
